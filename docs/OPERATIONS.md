@@ -70,6 +70,30 @@ Pre-built Grafana dashboards are available:
 | Business Metrics | Active users, trades, volume | `tot-business-metrics` |
 | Service Health | Per-service health and dependencies | `tot-service-health` |
 
+### Frailbox Log Rotation
+
+The legacy frailbox logger still writes to `stderr` unless `LOG_FILE` is set.
+Size-based rotation is opt-in so existing local runs keep their historical
+append-only behavior.
+
+| Variable | Description | Default |
+|----------|-------------|---------|
+| `LOG_FILE` | Active log file path. Rotation only applies when this is set. | `stderr` |
+| `LOG_ROTATE_MAX_BYTES` | Rotate the active file before a write would exceed this size. `0` or unset disables rotation. | unset |
+| `LOG_ROTATE_FILES` | Number of rotated files to retain as `.1`, `.2`, and so on. | `3` |
+
+Example:
+
+```sh
+LOG_FILE=/var/log/frailbox/frailbox.log \
+LOG_ROTATE_MAX_BYTES=10485760 \
+LOG_ROTATE_FILES=3 \
+./frailbox
+```
+
+With the default retention, the logger keeps the active log plus
+`frailbox.log.1`, `frailbox.log.2`, and `frailbox.log.3`.
+
 ### Alerting Rules
 
 Alerts are sent to PagerDuty and Slack (#ops-alerts channel).

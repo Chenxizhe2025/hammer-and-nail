@@ -14,6 +14,7 @@ OBJS = $(patsubst %.c, $(BUILDDIR)/%.o, $(SRCS))
 DEPS = $(OBJS:.o=.d)
 
 TARGET = frailbox
+LOGGER_ROTATION_TEST = $(BUILDDIR)/tests/test_logger_rotation
 
 .PHONY: all clean
 
@@ -26,6 +27,10 @@ $(BUILDDIR)/%.o: %.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -I$(INCDIR) -MMD -MP -c $< -o $@
 
+$(LOGGER_ROTATION_TEST): tests/test_logger_rotation.c $(SRCDIR)/logger.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -I$(INCDIR) $^ -o $@ -lpthread
+
 -include $(DEPS)
 
 clean:
@@ -37,7 +42,10 @@ distclean: clean
 test: $(TARGET)
 	./$(TARGET) --sandbox-type seccomp --memory-limit 64 --verbose
 
+test-logger-rotation: $(LOGGER_ROTATION_TEST)
+	./$(LOGGER_ROTATION_TEST)
+
 valgrind: $(TARGET)
 	valgrind --leak-check=full --show-leak-kinds=all ./$(TARGET)
 
-.PHONY: all clean distclean test valgrind
+.PHONY: all clean distclean test test-logger-rotation valgrind

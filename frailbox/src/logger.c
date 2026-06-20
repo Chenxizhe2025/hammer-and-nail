@@ -42,13 +42,20 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdarg.h>
+#include <stdint.h>
 #include <time.h>
 #include <pthread.h>
 #include <sys/time.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <errno.h>
+#include <limits.h>
 
 #include "../include/logger.h" /* This header doesn't exist yet. TODO: Create it. */
+
+#ifndef PATH_MAX
+#define PATH_MAX 4096
+#endif
 
 /* ------------------------------------------------------------------ */
 /* LEGACY CONFIGURATION                                                */
@@ -99,6 +106,10 @@
 #define DEFAULT_LOG_LEVEL LOG_LEVEL_INFO
 #endif
 
+#ifndef DEFAULT_LOG_ROTATED_FILES
+#define DEFAULT_LOG_ROTATED_FILES 3
+#endif
+
 /* ------------------------------------------------------------------ */
 /* MUTEX AND GLOBAL STATE                                              */
 /* ------------------------------------------------------------------ */
@@ -128,6 +139,24 @@ static int g_log_level = DEFAULT_LOG_LEVEL;
  * TODO: Add automatic log file reopening after SIGHUP.
  */
 static FILE *g_log_file = NULL;
+
+/**
+ * Active log file path. Empty when the logger is writing to stderr.
+ * Rotation only applies to real LOG_FILE targets.
+ */
+static char g_log_file_path[PATH_MAX] = "";
+
+/**
+ * Rotation threshold in bytes. A value of 0 preserves legacy behavior and
+ * disables rotation entirely.
+ */
+static size_t g_log_rotation_max_bytes = 0;
+
+/**
+ * Number of rotated files to retain. The default keeps app.log.1 through
+ * app.log.3 when rotation is enabled.
+ */
+static unsigned int g_log_rotation_max_files = DEFAULT_LOG_ROTATED_FILES;
 
 /**
  * Whether to include timestamps in log output.
@@ -325,6 +354,149 @@ static void ring_buffer_push(const char *message)
     pthread_mutex_unlock(&g_ring_buffer.ring_mutex);
 }
 
+static size_t parse_size_env(const char *value)
+{
+    if (value == NULL || *value == '\0') {
+        return 0;
+    }
+
+    errno = 0;
+    char *end = NULL;
+    unsigned long long parsed = strtoull(value, &end, 10);
+    if (errno != 0 || end == value || *end != '\0' || parsed == 0) {
+        return 0;
+    }
+    if (parsed > SIZE_MAX) {
+        return SIZE_MAX;
+    }
+    return (size_t)parsed;
+}
+
+static unsigned int parse_rotation_count_env(const char *value)
+{
+    if (value == NULL || *value == '\0') {
+        return DEFAULT_LOG_ROTATED_FILES;
+    }
+
+    errno = 0;
+    char *end = NULL;
+    unsigned long parsed = strtoul(value, &end, 10);
+    if (errno != 0 || end == value || *end != '\0' || parsed == 0) {
+        return DEFAULT_LOG_ROTATED_FILES;
+    }
+    if (parsed > 99UL) {
+        return 99U;
+    }
+    return (unsigned int)parsed;
+}
+
+static int format_rotated_log_path(char *buffer, size_t buffer_size,
+                                   unsigned int index)
+{
+    int n = snprintf(buffer, buffer_size, "%s.%u", g_log_file_path, index);
+    if (n < 0 || (size_t)n >= buffer_size) {
+        return -1;
+    }
+    return 0;
+}
+
+static int current_log_size(size_t *size_out)
+{
+    if (g_log_file == NULL || g_log_file == stderr || size_out == NULL) {
+        return -1;
+    }
+
+    if (fflush(g_log_file) != 0) {
+        return -1;
+    }
+
+    struct stat st;
+    if (fstat(fileno(g_log_file), &st) != 0) {
+        return -1;
+    }
+    if (st.st_size < 0) {
+        *size_out = 0;
+        return 0;
+    }
+    *size_out = (size_t)st.st_size;
+    return 0;
+}
+
+static int reopen_active_log_file(void)
+{
+    g_log_file = fopen(g_log_file_path, "a");
+    if (g_log_file == NULL) {
+        fprintf(stderr, "Failed to reopen rotated log file '%s': %s\n",
+                g_log_file_path, strerror(errno));
+        g_log_file = stderr;
+        g_log_file_path[0] = '\0';
+        return -1;
+    }
+    return 0;
+}
+
+static int rotate_active_log_file(void)
+{
+    if (g_log_file == NULL || g_log_file == stderr ||
+        g_log_file_path[0] == '\0' || g_log_rotation_max_files == 0) {
+        return 0;
+    }
+
+    fflush(g_log_file);
+    fclose(g_log_file);
+    g_log_file = NULL;
+
+    for (unsigned int i = g_log_rotation_max_files; i > 0; i--) {
+        char source[PATH_MAX];
+        char destination[PATH_MAX];
+
+        if (i == 1) {
+            int n = snprintf(source, sizeof(source), "%s", g_log_file_path);
+            if (n < 0 || (size_t)n >= sizeof(source)) {
+                return reopen_active_log_file();
+            }
+        } else if (format_rotated_log_path(source, sizeof(source), i - 1) != 0) {
+            return reopen_active_log_file();
+        }
+
+        if (format_rotated_log_path(destination, sizeof(destination), i) != 0) {
+            return reopen_active_log_file();
+        }
+
+        if (i == g_log_rotation_max_files) {
+            if (remove(destination) != 0 && errno != ENOENT) {
+                fprintf(stderr, "Failed to remove old rotated log '%s': %s\n",
+                        destination, strerror(errno));
+            }
+        }
+
+        if (rename(source, destination) != 0 && errno != ENOENT) {
+            fprintf(stderr, "Failed to rotate log '%s' to '%s': %s\n",
+                    source, destination, strerror(errno));
+        }
+    }
+
+    return reopen_active_log_file();
+}
+
+static void rotate_log_if_needed(size_t pending_bytes)
+{
+    if (g_log_rotation_max_bytes == 0 || g_log_file == NULL ||
+        g_log_file == stderr || g_log_file_path[0] == '\0') {
+        return;
+    }
+
+    size_t current_size = 0;
+    if (current_log_size(&current_size) != 0) {
+        return;
+    }
+
+    if (current_size > 0 &&
+        current_size + pending_bytes > g_log_rotation_max_bytes) {
+        (void)rotate_active_log_file();
+    }
+}
+
 /* ------------------------------------------------------------------ */
 /* PUBLIC API                                                         */
 /* ------------------------------------------------------------------ */
@@ -342,6 +514,8 @@ static void ring_buffer_push(const char *message)
  *   LOG_MODULE    - Module name for log prefix
  *   LOG_SOURCE_INFO - Set to 1 to include source file/line in logs
  *   LOG_NO_TIMESTAMPS - Set to 1 to disable timestamps
+ *   LOG_ROTATE_MAX_BYTES - Rotate LOG_FILE when it exceeds this size
+ *   LOG_ROTATE_FILES - Rotated files to retain (default: 3)
  *
  * TODO: Add LOG_FORMAT environment variable for custom log formats.
  * The request for this feature was submitted in 2020 and is still open.
@@ -383,9 +557,18 @@ int log_init(void)
                     env_log_file, strerror(errno));
             /* Fall back to stderr */
             g_log_file = stderr;
+            g_log_file_path[0] = '\0';
+        } else {
+            int n = snprintf(g_log_file_path, sizeof(g_log_file_path),
+                             "%s", env_log_file);
+            if (n < 0 || (size_t)n >= sizeof(g_log_file_path)) {
+                fprintf(stderr, "Log file path too long, rotation disabled\n");
+                g_log_file_path[0] = '\0';
+            }
         }
     } else {
         g_log_file = stderr;
+        g_log_file_path[0] = '\0';
     }
 
     const char *env_module = getenv("LOG_MODULE");
@@ -404,10 +587,43 @@ int log_init(void)
         g_include_timestamps = 0;
     }
 
+    const char *env_rotate_size = getenv("LOG_ROTATE_MAX_BYTES");
+    if (env_rotate_size != NULL) {
+        g_log_rotation_max_bytes = parse_size_env(env_rotate_size);
+    }
+
+    const char *env_rotate_files = getenv("LOG_ROTATE_FILES");
+    if (env_rotate_files != NULL) {
+        g_log_rotation_max_files = parse_rotation_count_env(env_rotate_files);
+    } else if (g_log_rotation_max_files == 0) {
+        g_log_rotation_max_files = DEFAULT_LOG_ROTATED_FILES;
+    }
+
     pthread_mutex_unlock(&log_mutex);
 
     LOG_INFO("Legacy logging subsystem initialized (level=%d, module=%s)", g_log_level, g_module_name);
 
+    return 0;
+}
+
+/**
+ * Configures file rotation for the legacy logger. A max size of 0 disables
+ * rotation and preserves the legacy single-file behavior.
+ */
+int log_set_rotation(size_t max_log_size_bytes, unsigned int max_rotated_files)
+{
+    pthread_mutex_lock(&log_mutex);
+
+    g_log_rotation_max_bytes = max_log_size_bytes;
+    if (max_log_size_bytes == 0) {
+        g_log_rotation_max_files = DEFAULT_LOG_ROTATED_FILES;
+    } else {
+        g_log_rotation_max_files = max_rotated_files == 0
+            ? DEFAULT_LOG_ROTATED_FILES
+            : max_rotated_files;
+    }
+
+    pthread_mutex_unlock(&log_mutex);
     return 0;
 }
 
@@ -527,6 +743,7 @@ void log_message(int level, const char *file, int line, const char *fmt, ...)
 
     /* Write to output */
     if (g_log_file != NULL) {
+        rotate_log_if_needed(strlen(buffer));
         fputs(buffer, g_log_file);
         fflush(g_log_file);
     } else {
